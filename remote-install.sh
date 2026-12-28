@@ -10,7 +10,11 @@ METRICS=127.0.0.1:20241
 say() { printf '[Wukong VPS] %s\n' "$*"; }
 die() { say "错误：$*" >&2; exit 1; }
 banner() {
-    printf '\n%s\n%s\n%s\n\n' '欢迎使用 Wukong VPS · NAT 小鸡一键安装' '轻量 NAT VPS，欢迎访问 https://wukongvps.cloud' 'A  VLESS + Reality · TCP    B  VLESS + WS + TLS · 临时隧道    C  Hysteria 2 · UDP'
+    printf '\n%s\n%s\n\n' '欢迎使用 Wukong VPS · NAT 小鸡一键安装' '轻量 NAT VPS，欢迎访问 https://wukongvps.cloud'
+    printf '%s\n' 'A  VLESS + Reality（TCP）' 'B  Cloudflare 临时隧道（无需入站端口）' 'C  Hysteria 2（UDP）'
+    printf '\n%s\n' '方括号内是默认值。直接回车采用默认值，输入其他内容即可修改。'
+    printf '%s\n' "独立程序目录  $BASE/（sing-box、cloudflared）" "临时下载目录  $BASE/dl/（结束后清理本次下载）" "独立配置目录  $CONF/"
+    printf '%s\n\n' '只管理 natnode 专用服务，不替换其他目录中的同名程序。'
 }
 ask() {
     printf '%s [%s]：' "$1" "$2" >&2
@@ -21,8 +25,57 @@ port() {
     case "$1" in ''|0*|*[!0-9]*|??????*) die "端口必须为 1 到 65535 的十进制数";; esac
     [ "$1" -le 65535 ] || die "端口不能大于 65535"
 }
+ipv4() {
+    printf '%s\n' "$1" | awk -F. '
+        NR!=1 || NF!=4 {bad=1}
+        {for(i=1;i<=NF;i++) if ($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>255 || $i ~ /^0[0-9]/) bad=1}
+        END {exit (bad || NR!=1)}'
+}
+valid_host() {
+    case "$1" in
+        ''|[-.]*|*[!a-zA-Z0-9.-]*|*..*|*.) return 1 ;;
+        *[!0-9.]*) printf '%s\n' "$1" | awk -F. '
+            length>253 || NF<2 {exit 1}
+            {for(i=1;i<=NF;i++) if (length($i)>63 || $i ~ /^-/ || $i ~ /-$/) exit 1}' ;;
+        *) ipv4 "$1" ;;
+    esac
+}
 host() {
-    case "$1" in ''|[-.]*|*[!a-zA-Z0-9.-]*|*..*|*.) die "请输入公网 IPv4 或域名，不带协议、端口和路径";; esac
+    valid_host "$1" || die "请输入有效的 IPv4 或域名，不带协议、端口和路径"
+}
+detect_ipv4() {
+    for endpoint in https://api.ipify.org https://ipv4.icanhazip.com; do
+        ip=$(curl -q -4fsS --noproxy '*' --connect-timeout 3 --max-time 5 --max-filesize 64 "$endpoint" 2>/dev/null) || continue
+        ipv4 "$ip" || continue
+        case "$ip" in
+            0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*) continue ;;
+        esac
+        printf '%s' "$ip"
+        return 0
+    done
+    return 1
+}
+public_address() {
+    if detected=$(detect_ipv4); then
+        say "自动检测到出口公网 IPv4：$detected" >&2
+        if [ -n "$1" ] && [ "$1" != "$detected" ]; then
+            say "上次使用 $1。若入站地址不同，请输入实际地址。" >&2
+        fi
+        choice=$(ask 'IP 是否正确？回车确认，输入 N 重填，或直接输入 IP / 域名' Y) || exit 1
+        case "$choice" in
+            y|Y|yes|YES) printf '%s' "$detected"; return ;;
+            n|N|no|NO) ;;
+            *) if valid_host "$choice"; then printf '%s' "$choice"; return; fi
+               say '地址格式不正确，请重新输入。' >&2 ;;
+        esac
+    else
+        say '未能自动检测公网 IPv4。' >&2
+    fi
+    while :; do
+        manual=$(ask '请输入公网 IPv4 或域名' "$1") || exit 1
+        if valid_host "$manual"; then printf '%s' "$manual"; return; fi
+        say '请填写有效的 IPv4 或域名，不要带协议和端口。' >&2
+    done
 }
 banner
 if [ "${1:-}" = --help ]; then
@@ -46,14 +99,46 @@ case "$(uname -m)" in
         CF_SHA=4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947 ;;
     *) die "不支持的 CPU 架构" ;;
 esac
+# Allow upgrades of the original Wukong layout, including a partial start.
+legacy=0
+if [ -f "$PARAMS" ] && [ -f "$BASE/run-singbox.sh" ] &&
+   grep -Fq 'exec /opt/natnode/sing-box run -c /etc/natnode/config.json' "$BASE/run-singbox.sh" &&
+   grep -Fq 'command="/opt/natnode/run-singbox.sh"' /etc/init.d/natnode-singbox 2>/dev/null; then
+    legacy=1
+fi
+for path in "$BASE" "$CONF"; do
+    [ ! -L "$path" ] || die "路径是符号链接，停止安装：$path"
+    if [ -e "$path" ]; then
+        [ -d "$path" ] && [ "$(stat -c %u "$path")" = 0 ] || die "目录不属于本安装器：$path"
+        if [ "$legacy" = 0 ] && [ ! -f "$path/.wukong-natvps" ] && [ -n "$(ls -A "$path")" ]; then
+            die "$path 已被其他文件占用，未覆盖。"
+        fi
+    fi
+done
+for path in "$BASE/dl" "$BASE/sing-box" "$BASE/cloudflared" "$BASE/run-singbox.sh" "$BASE/run-argo.sh" "$BASE/argo-status.sh" "$PARAMS" "$CONF/config.json" "$CONF/hy.key" "$CONF/hy.crt" /usr/local/bin/node-info /root/node-info.txt /etc/init.d/natnode-singbox /etc/init.d/natnode-argo /var/log/natnode-singbox.log /var/log/natnode-argo.log; do
+    [ ! -L "$path" ] || die "发现冲突的符号链接，停止安装：$path"
+done
+for path in /etc/init.d/natnode-singbox /etc/init.d/natnode-argo /usr/local/bin/node-info /root/node-info.txt; do
+    [ -e "$path" ] || continue
+    case "$path" in
+        */natnode-singbox) marker='command="/opt/natnode/run-singbox.sh"' ;;
+        */natnode-argo) marker='command="/opt/natnode/run-argo.sh"' ;;
+        */node-info) marker='. /etc/natnode/params' ;;
+        *) marker='Wukong VPS · https://wukongvps.cloud' ;;
+    esac
+    grep -Fq "$marker" "$path" || die "已存在其他程序的文件，未覆盖：$path"
+done
 UUID='' PRIV='' PUB='' SID='' WS_PATH='' WS_PORT='' HY_PASS=''
 [ ! -f "$PARAMS" ] || . "$PARAMS"
-# Preserve credentials on upgrades. Do not take a server address from an external IP service.
+# Only interactive A/C installs need an address lookup.
 MODE=interactive
 case "$#" in
     0)
         [ ! -f "$PARAMS" ] || say "重装会停用未选择的协议，重新启动 B 会换临时域名。"
-        CHOICE=$(ask '选择线路（例如 a,b）' 'a,b,c')
+        default_tcp=${PUBLIC_PORT:-1902}
+        default_udp=${HY_PUBLIC:-$default_tcp}
+        say "默认全选 A+B+C。端口为公网 → 内部：TCP $default_tcp → ${INNER_PORT:-$default_tcp}，UDP $default_udp → ${HY_PORT:-$default_udp}"
+        CHOICE=$(ask '选择线路（回车全选，也可输入 a、b、c 或 a,b 等组合）' 'a,b,c')
         ADDR_DEFAULT=${SERVER_ADDR:-}
         SNI=${SNI:-www.microsoft.com}
         CF_ADDR=${CF_ADDR:-}
@@ -76,9 +161,9 @@ case "$CHOICE" in *b*) B=1;; esac
 case "$CHOICE" in *c*) C=1;; esac
 if [ "$MODE" = interactive ]; then
     if [ "$A$C" != 00 ]; then
-        SERVER_ADDR=$(ask '面板上的公网 IPv4 或域名（必填）' "$ADDR_DEFAULT")
+        SERVER_ADDR=$(public_address "$ADDR_DEFAULT")
         host "$SERVER_ADDR"
-        say "请使用面板已分配的端口（可自行更改下列默认值），不要占用 SSH。回车接受方括号内的值。"
+        say "请按实际端口映射填写，不要占用 SSH。直接回车采用默认值。"
     fi
     if [ "$A" = 1 ]; then
         PUBLIC_PORT=$(ask 'A · TCP 公网端口' "${PUBLIC_PORT:-1902}")
@@ -106,7 +191,8 @@ if [ "$C" = 1 ]; then
     port "$HY_PORT"; port "$HY_PUBLIC"
     say "C · UDP $HY_PUBLIC → $HY_PORT"
 fi
-mkdir -p "$BASE/dl" "$CONF"
+mkdir -p "$BASE/dl" "$CONF" /usr/local/bin
+touch "$BASE/.wukong-natvps" "$CONF/.wukong-natvps"
 chmod 700 "$BASE/dl" "$CONF"
 export TMPDIR="$BASE/dl"
 stage=$(mktemp -d "$TMPDIR/install.XXXXXX")
@@ -384,22 +470,7 @@ wait_argo() {
 }
 PROBES
 . "$BASE/argo-status.sh"
-DEADLINE=$(( $(now_s) + 150 ))
-if [ "$B" = 0 ]; then
-    rc-service natnode-singbox start >/dev/null
-else
-say "等待 Cloudflare 隧道（启动和探测合计预算 150 秒，后台服务独立重试）"
-if [ "$SMALL" = 1 ]; then
-    rc-service natnode-argo start >/dev/null
-    wait_argo "$(( $(now_s) + 35 ))" || say "隧道仍在申请，先启动直连服务"
-    rc-service natnode-singbox start >/dev/null
-else
-    rc-service natnode-singbox start >/dev/null
-    rc-service natnode-argo start >/dev/null
-fi
-
-fi
-cat > /usr/local/bin/node-info <<'EOF'
+cat > "$stage/node-info" <<'EOF'
 #!/bin/sh
 set -eu
 umask 077
@@ -407,6 +478,9 @@ umask 077
 . /opt/natnode/argo-status.sh
 {
     echo "===== Wukong VPS · https://wukongvps.cloud ====="
+    if ! rc-service natnode-singbox status >/dev/null 2>&1; then
+        echo "提示：sing-box 未运行，以下仅为配置信息。请检查服务状态。"
+    fi
     echo "链接包含登录凭据，请妥善保管。再次查看请运行 node-info"
     if [ "$A" = 1 ]; then
         echo "A · VLESS + Reality · TCP $PUBLIC_PORT → $INNER_PORT"
@@ -431,7 +505,20 @@ umask 077
 } | tee /root/node-info.txt
 chmod 600 /root/node-info.txt
 EOF
-chmod 755 /usr/local/bin/node-info
+chmod 755 "$stage/node-info"
+mv -f "$stage/node-info" /usr/local/bin/node-info
+say "已安装 node-info。正在启动服务，请等待安装完成。"
+start_tunnel() {
+    rc-service natnode-argo start >/dev/null || say "隧道启动失败，其他线路会继续启动。请检查 /var/log/natnode-argo.log"
+}
+DEADLINE=$(( $(now_s) + 150 ))
+if [ "$B" = 1 ] && [ "$SMALL" = 1 ]; then
+    start_tunnel
+    wait_argo "$(( $(now_s) + 35 ))" || say "隧道仍在申请，先启动直连服务"
+fi
+rc-service natnode-singbox start >/dev/null || die "sing-box 启动失败，请检查 /var/log/natnode-singbox.log。可运行 node-info 查看配置。"
+if [ "$B" = 1 ] && [ "$SMALL" = 0 ]; then start_tunnel; fi
+if [ "$B" = 1 ]; then say "正在确认隧道及域名，请等待（含启动最多约 150 秒）。"; fi
 # ── 等待隧道就绪 ────────────────────────────────────────────────────────────
 if [ "$B" = 1 ] && ! wait_argo "$DEADLINE" && [ -z "$(argo_host || true)" ]; then
     say "隧道仍未就绪，稍后用 node-info 取最新链接"
