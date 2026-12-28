@@ -1,0 +1,60 @@
+# Wukong VPS · NAT 小鸡一键安装
+
+在一台 Alpine NAT VPS 上按需启用 **VLESS Reality、Cloudflare 临时隧道和 Hysteria 2**。三条线路共用一个 sing-box，选了临时隧道才会运行 cloudflared。支持在其他平台使用。
+
+**[访问 Wukong VPS 官网 → wukongvps.cloud](https://wukongvps.cloud)**
+
+## 先选线路
+
+| 输入 | 线路 | 面板需要的端口映射 |
+| --- | --- | --- |
+| `a` | VLESS + Reality | TCP |
+| `b` | VLESS + WebSocket + TLS，经 Cloudflare 临时隧道 | 无需入站端口 |
+| `c` | Hysteria 2（HY2） | UDP |
+| `a,b` | Reality 和临时隧道 | TCP |
+| 直接回车 | 三条全部启用 | TCP 和 UDP |
+
+也可以输入 `a,c` 或 `b,c`。大小写均可。**没有 UDP 映射时请选择 `a,b`，不要选 C。**
+
+## 一条命令安装
+
+**先用 SSH 登录小鸡，再在小鸡的终端粘贴下面的命令。** 无需另外准备管理机，不需要给安装脚本输入 SSH 密码。
+
+适用 Alpine Linux + OpenRC，使用 root 运行。支持 x86_64 和 aarch64。请先查看 [安装脚本](remote-install.sh)，确认来源后执行。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/suzhen1866-commits/wukong-natvps/main/remote-install.sh -o /root/wukong-install.sh && sh /root/wukong-install.sh
+```
+
+没有 curl 时先执行 `apk add --no-cache ca-certificates curl`。安装需要访问 GitHub Releases。使用 B 还需要能访问 Cloudflare。
+
+1. 选择线路。只装 B 不需要填写公网地址或端口。
+2. 输入面板显示的公网 IPv4 或直连域名，不带协议和端口。不要填小鸡的内网 IP。
+3. 按面板分别填写 TCP、UDP 的公网端口和内部端口。方括号中的数字可以改，直接回车才采用默认值。
+4. 复制需要的链接导入客户端。以后随时运行 `node-info` 查看。
+
+例如，面板把 TCP 公网 32001 转发到内部 443，就依次输入 `32001`、`443`。如果 TCP 和 UDP 都分配到 1902 并转到内部 1902，两组都可填 1902。脚本不会创建平台映射，也不会修改 SSH 端口。
+
+## 已安装的机器
+
+- **查看链接**　执行 `node-info`。链接保存在 `/root/node-info.txt`，包含登录凭据，不要公开分享终端截图或日志。
+- **更换线路**　重新执行安装命令。以本次选择为准，未选的旧线路会停用。脚本复用已生成的身份信息。重启临时隧道可能改变域名，届时重新获取 B 链接。
+- **检查状态**　执行 `rc-service natnode-singbox status`。使用 B 时再执行 `rc-service natnode-argo status`。服务由 OpenRC 管理，开机自启，异常退出后自动重试。
+- **隧道暂未就绪**　临时域名可能需要一点时间才能解析。先使用已就绪的线路，稍后运行 `node-info`。临时隧道依赖第三方服务，域名和可用性不能保证。
+- **HY2 证书**　首次安装会在本机生成自签名证书。链接携带 `pinSHA256`，请确认客户端实际校验该指纹。只跳过证书验证却忽略指纹的客户端无法验证服务端身份。可在小鸡执行 `openssl x509 -in /etc/natnode/hy.crt -noout -fingerprint -sha256` 核对。
+- **日志**　查看 `/var/log/natnode-singbox.log` 和 `/var/log/natnode-argo.log`。配置与私钥保存在 `/etc/natnode/`，请勿上传。
+
+## 低内存与版本
+
+在 cgroup v2 内存上限低于 96 MiB 时启用低内存模式。下载与解压放到磁盘目录，服务分阶段启动，限制 Go 并行度并提高回收频率。12 MiB 是每个 Go 运行时的软目标，实际进程内存可能更高。
+
+在 Wukong VPS 的 64 MB Alpine x86_64 实例上完成三条线路的 HTTPS 连通测试。结果仅代表测试环境，持续负载与并发会影响内存占用。内存紧张时可减少启用的线路。
+
+| 组件 | 固定版本 |
+| --- | --- |
+| [sing-box](https://github.com/SagerNet/sing-box/releases/tag/v1.14.11) | 1.14.11 |
+| [cloudflared](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.2) | 2026.12.2 |
+
+安装器按架构检查固定的 SHA-256，校验不通过时终止。升级版本需要同时更新校验值并重新测试。
+
+仅在自己拥有或获授权的服务器上使用，请遵守服务商条款及当地法律。
