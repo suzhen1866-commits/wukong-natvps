@@ -6,7 +6,7 @@
 
 ## 先选线路
 
-| 输入 | 线路 | 面板需要的端口映射 |
+| 输入 | 线路 | 所需入站映射 |
 | --- | --- | --- |
 | `a` | VLESS + Reality | TCP |
 | `b` | VLESS + WebSocket + TLS，经 Cloudflare 临时隧道 | 无需入站端口 |
@@ -28,12 +28,26 @@ curl -fsSL https://raw.githubusercontent.com/suzhen1866-commits/wukong-natvps/ma
 
 没有 curl 时先执行 `apk add --no-cache ca-certificates curl`。安装需要访问 GitHub Releases。使用 B 还需要能访问 Cloudflare。
 
-1. 选择线路。只装 B 不需要填写公网地址或端口。
-2. 输入面板显示的公网 IPv4 或直连域名，不带协议和端口。不要填小鸡的内网 IP。
-3. 按面板分别填写 TCP、UDP 的公网端口和内部端口。方括号中的数字可以改，直接回车才采用默认值。
+**默认值合适时，一路按回车就能安装。** 首次安装默认全选 A、B、C，TCP 和 UDP 都默认公网 1902 → 内部 1902。请先确认这些端口可用，切勿占用 SSH 端口。
+
+1. 选择线路。只装 B 时自动跳过地址和端口问题。
+2. 选择 A 或 C 后，脚本会通过 api.ipify.org 检测出口公网 IPv4，失败时尝试 ipv4.icanhazip.com。这些服务会看到出口 IP。结果正确就按回车，若入站地址不同，可直接输入正确的 IP 或域名，或输入 `N` 后重新填写。检测失败时可沿用上次的地址，首次安装则需手动输入。
+3. 按实际映射填写 TCP、UDP 的公网端口和内部端口。每一项都显示回车将采用的值。首次安装时内部端口默认跟随公网端口，UDP 公网端口默认跟随 TCP 公网端口。重装优先显示上次的端口。
 4. 复制需要的链接导入客户端。以后随时运行 `node-info` 查看。
 
-例如，面板把 TCP 公网 32001 转发到内部 443，就依次输入 `32001`、`443`。如果 TCP 和 UDP 都分配到 1902 并转到内部 1902，两组都可填 1902。脚本不会创建平台映射，也不会修改 SSH 端口。
+例如，TCP 公网 32001 转发到内部 443，就依次输入 `32001`、`443`。如果 TCP 和 UDP 都分配到 1902 并转到内部 1902，首次安装时各项直接回车即可。脚本不会创建端口映射，也不会修改 SSH 端口。
+
+## 安装位置
+
+| 用途 | 专用路径 |
+| --- | --- |
+| 下载和解压 | `/opt/natnode/dl/install.XXXXXX/`，每次独立创建，退出时清理本次临时文件 |
+| 可执行文件 | `/opt/natnode/sing-box`、`/opt/natnode/cloudflared` |
+| 配置和证书 | `/etc/natnode/` |
+| OpenRC 服务 | `/etc/init.d/natnode-singbox`、`/etc/init.d/natnode-argo` |
+| 查看链接 | `/usr/local/bin/node-info` |
+
+脚本只管理上述专用程序和服务，不替换其他目录中的 sing-box 或 cloudflared。若专用路径已被其他文件占用，脚本会提示冲突并停止。已有服务使用同一端口时，请选择其他端口。
 
 ## 已安装的机器
 
