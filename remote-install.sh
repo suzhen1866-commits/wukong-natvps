@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wukong VPS | Alpine / OpenRC NAT installer
+# Wukong VPS | Alpine (OpenRC) and Debian (systemd) NAT installer
 # One sing-box process, plus cloudflared only for selection B.
 set -eu
 umask 077
@@ -88,17 +88,71 @@ if [ "${1:-}" = --info ]; then
     [ -x /usr/local/bin/node-info ] || die "尚未安装"
     exec /usr/local/bin/node-info
 fi
-command -v apk >/dev/null 2>&1 || die "仅支持 Alpine Linux"
-command -v rc-service >/dev/null 2>&1 || die "需要 OpenRC"
+# Platform checks run before the installer creates files or contacts a service.
+detect_os() {
+    [ -r "$1" ] || die "无法读取 /etc/os-release"
+    os_id=$(awk -F= '$1=="ID"{gsub(/["\047[:space:]]/,"",$2);print $2;exit}' "$1")
+    case "$os_id" in
+        alpine|debian) printf '%s\n' "$os_id" ;;
+        *) die "仅支持 Alpine Linux 或 Debian" ;;
+    esac
+}
+memory_bytes() {
+    # Prefer the smaller of the container limit and visible physical memory.
+    {
+        awk '/^MemTotal:/{printf "%.0f\n",$2*1024}' "$1" 2>/dev/null || :
+        shift
+        for limit in "$@"; do
+            if [ -r "$limit" ]; then cat "$limit"; fi
+        done
+    } | awk '/^[0-9]+$/ && $1+0>0 && $1+0<9007199254740992 {
+        if(!m || $1+0<m)m=$1+0
+    } END{printf "%.0f\n",m+0}'
+}
+check_memory() {
+    [ "$1" = debian ] || return 0
+    [ "$2" -gt 0 ] || die "无法确认 Debian 内存上限，未安装"
+    [ "$2" -gt $((90 * 1048576)) ] || die "Debian 内存必须大于 90 MiB，当前约 $(( $2 / 1048576 )) MiB。请重装 Alpine 系统再执行脚本。"
+}
+# End platform helpers
+OS=$(detect_os /etc/os-release)
+MEM_BYTES=$(memory_bytes /proc/meminfo /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes /sys/fs/cgroup/memory.limit_in_bytes)
+MEM_MAX_MB=$(( MEM_BYTES / 1048576 ))
+check_memory "$OS" "$MEM_BYTES"
+case "$OS" in
+    alpine)
+        command -v apk >/dev/null && command -v rc-service >/dev/null && command -v rc-update >/dev/null || die "Alpine 需要 apk 和 OpenRC"
+        say "自动识别 Alpine Linux · OpenRC"
+        LIBC=musl NODE_INIT=openrc ;;
+    debian)
+        command -v apt-get >/dev/null && command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die "Debian 需要 apt 和运行中的 systemd"
+        say "自动识别 Debian · systemd"
+        LIBC=glibc NODE_INIT=systemd ;;
+esac
 case "$(uname -m)" in
     x86_64) ARCH=amd64
-        SB_SHA=95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e
         CF_SHA=758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2 ;;
     aarch64) ARCH=arm64
-        SB_SHA=e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a
         CF_SHA=4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947 ;;
     *) die "不支持的 CPU 架构" ;;
 esac
+case "$ARCH-$LIBC" in
+    amd64-musl)  SB_SHA=95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e ;;
+    arm64-musl)  SB_SHA=e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a ;;
+    amd64-glibc) SB_SHA=26299981d00bdacfd90e9da65f11af8a8e3f8c26f46f678a5ea3982d40db196f ;;
+    arm64-glibc) SB_SHA=766ff3b868dff8fc6cc0020acddab960bedb47d1a375a302d24062e0dc12ff8f ;;
+esac
+if [ "$OS" = debian ]; then
+    for component in singbox argo; do
+        unit="/etc/systemd/system/natnode-$component.service"
+        existing=$(systemctl show -p FragmentPath --value "natnode-$component.service" 2>/dev/null || :)
+        [ -z "$existing" ] || [ "$existing" = "$unit" ] || die "服务名已占用：$existing"
+        [ ! -L "$unit" ] || die "服务文件是符号链接：$unit"
+        if [ -e "$unit" ]; then
+            grep -Fxq "ExecStart=$BASE/run-$component.sh" "$unit" || die "已存在其他服务，未覆盖：$unit"
+        fi
+    done
+fi
 # Allow upgrades of the original Wukong layout, including a partial start.
 legacy=0
 if [ -f "$PARAMS" ] && [ -f "$BASE/run-singbox.sh" ] &&
@@ -199,12 +253,22 @@ export TMPDIR="$BASE/dl"
 stage=$(mktemp -d "$TMPDIR/install.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' INT TERM HUP
-if ! command -v curl >/dev/null || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-    apk add --no-cache ca-certificates curl >/dev/null
-fi
-if [ "$C" = 1 ] && ! command -v openssl >/dev/null; then
-    apk add --no-cache openssl >/dev/null
-fi
+ensure_tools() {
+    set --
+    if ! command -v curl >/dev/null || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+        set -- "$@" ca-certificates curl
+    fi
+    if [ "$C" = 1 ] && ! command -v openssl >/dev/null; then set -- "$@" openssl; fi
+    [ "$#" -gt 0 ] || return 0
+    if [ "$OS" = alpine ]; then
+        apk add --no-cache "$@" >/dev/null
+    else
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get -o Acquire::Languages=none update -qq
+        apt-get -o Acquire::Languages=none install -y --no-install-recommends "$@" >/dev/null
+    fi
+}
+ensure_tools
 download() {
     curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 3 -o "$stage/$1" "$2" || die "下载 $1 失败"
     printf '%s  %s\n' "$3" "$stage/$1" | sha256sum -c - >/dev/null || die "$1 SHA-256 校验失败"
@@ -217,8 +281,8 @@ if [ -x "$BASE/sing-box" ] && [ -s "$CONF/sb-$SB_SHA.sha256" ] && sha256sum -c "
     ln "$BASE/sing-box" "$stage/sing-box"
 else
 say "下载并校验 sing-box $SB_VER"
-download sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v$SB_VER/sing-box-$SB_VER-linux-$ARCH-musl.tar.gz" "$SB_SHA"
-tar -xzf "$stage/sb.tar.gz" -C "$stage"
+download sb.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v$SB_VER/sing-box-$SB_VER-linux-$ARCH-$LIBC.tar.gz" "$SB_SHA"
+tar --no-same-owner -xzf "$stage/sb.tar.gz" -C "$stage"
 mv "$stage"/sing-box-*/sing-box "$stage/sing-box"
 chmod 755 "$stage/sing-box"
 fi
@@ -346,30 +410,33 @@ SNI='$SNI'
 CF_ADDR='$CF_ADDR'
 NODE_NAME='$NODE_NAME'
 METRICS='$METRICS'
+NODE_INIT='$NODE_INIT'
 EOF
 # Only replace the previous setup once the downloads and configuration have passed validation.
 for svc in natnode-argo natnode-singbox; do
-    if [ -x "/etc/init.d/$svc" ]; then
+    if [ "$OS" = debian ]; then
+        if [ -f "/etc/systemd/system/$svc.service" ]; then
+            systemctl stop "$svc.service"
+            if [ "$B" = 0 ] && [ "$svc" = natnode-argo ]; then systemctl disable "$svc.service"; fi
+        fi
+    elif [ -x "/etc/init.d/$svc" ]; then
         rc-service "$svc" stop >/dev/null 2>&1 || true
     fi
 done
-if [ "$B" = 0 ] && [ -e /etc/runlevels/default/natnode-argo ]; then
+if [ "$OS" = alpine ] && [ "$B" = 0 ] && [ -e /etc/runlevels/default/natnode-argo ]; then
     rc-update del natnode-argo default >/dev/null
 fi
 if ! [ "$stage/sing-box" -ef "$BASE/sing-box" ]; then
     mv -f "$stage/sing-box" "$BASE/sing-box"
     sha256sum "$BASE/sing-box" > "$CONF/sb-$SB_SHA.sha256"
 fi
+chown 0:0 "$BASE/sing-box"
 if [ -f "$stage/cloudflared" ]; then mv -f "$stage/cloudflared" "$BASE/cloudflared"; fi
 mv -f "$stage/config.json" "$CONF/config.json"
 mv -f "$stage/params" "$PARAMS"
 chmod 600 "$PARAMS" "$CONF/config.json"
 # ── 内存限制：小鸡内存小（64M~128M），两个 Go 程序都要设软上限 ─────────────
 # GOMEMLIMIT 让 Go 在接近上限时加紧回收内存；额度取小鸡内存上限的 1/4，最少 12M、最多 64M。
-MEM_MAX_MB=0
-if [ -r /sys/fs/cgroup/memory.max ] && [ "$(cat /sys/fs/cgroup/memory.max)" != max ]; then
-    MEM_MAX_MB=$(( $(cat /sys/fs/cgroup/memory.max) / 1048576 ))
-fi
 if [ "$MEM_MAX_MB" -gt 0 ]; then GO_LIMIT_MB=$(( MEM_MAX_MB / 4 )); else GO_LIMIT_MB=64; fi
 [ "$GO_LIMIT_MB" -lt 12 ] && GO_LIMIT_MB=12
 [ "$GO_LIMIT_MB" -gt 64 ] && GO_LIMIT_MB=64
@@ -398,14 +465,44 @@ cat > "$BASE/run-argo.sh" <<EOF
 #!/bin/sh
 { echo -500 > /proc/self/oom_score_adj; } 2>/dev/null || true
 export GOMEMLIMIT=${GO_LIMIT_MB}MiB GOGC=${GO_GC}${GO_EXTRA}
+if [ "$OS" = debian ]; then sleep \$(( \$(od -An -N1 -tu1 /dev/urandom | tr -d ' ') % 21 )); fi
 exec $BASE/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol http2 --ha-connections 2 --metrics $METRICS --loglevel warn --url http://127.0.0.1:$WS_PORT
 EOF
 chmod 755 "$BASE/run-argo.sh"
 fi
 chmod 755 "$BASE/run-singbox.sh"
 
-# ── OpenRC 服务（崩溃自动拉起，开机自启） ──────────────────────────────────
 say "注册开机自启服务"
+if [ "$OS" = debian ]; then
+    write_unit() {
+        cat > "$stage/natnode-$1.service" <<EOF
+[Unit]
+Description=Wukong VPS natnode $1
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=$BASE/run-$1.sh
+Restart=always
+RestartSec=$2
+StandardOutput=append:/var/log/natnode-$1.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        install -m 0644 "$stage/natnode-$1.service" "/etc/systemd/system/natnode-$1.service"
+    }
+    write_unit singbox 5
+    if [ "$B" = 1 ]; then write_unit argo 30; fi
+    systemctl daemon-reload
+    systemctl enable natnode-singbox.service
+    if [ "$B" = 1 ]; then systemctl enable natnode-argo.service; fi
+else
+# ── OpenRC 服务（崩溃自动拉起，开机自启） ──────────────────────────────────
 cat > /etc/init.d/natnode-singbox <<'EOF'
 #!/sbin/openrc-run
 description="Wukong VPS: sing-box (natnode)"
@@ -438,8 +535,17 @@ chmod 755 /etc/init.d/natnode-singbox
 rc-update add natnode-singbox default >/dev/null
 if [ "$B" = 1 ]; then rc-update add natnode-argo default >/dev/null; fi
 
+fi
+
 # Keep probes small on Alpine. The monotonic deadline includes probe and startup time.
 cat > "$BASE/argo-status.sh" <<'PROBES'
+service_active() {
+    if [ "$NODE_INIT" = systemd ]; then
+        systemctl is-active --quiet natnode-singbox.service
+    else
+        rc-service natnode-singbox status >/dev/null 2>&1
+    fi
+}
 now_s() {
     read -r seconds rest < /proc/uptime
     echo "${seconds%%.*}"
@@ -457,7 +563,7 @@ argo_host() {
     [ -n "$tunnel_name" ] || return 1
     # The local connector can be ready before its temporary DNS record exists.
     if [ -z "$CF_ADDR" ]; then
-        busybox timeout 4 getent hosts "$tunnel_name" >/dev/null 2>&1 || return 1
+        timeout 4 getent hosts "$tunnel_name" >/dev/null 2>&1 || return 1
     fi
     printf '%s\n' "$tunnel_name"
 }
@@ -479,7 +585,7 @@ umask 077
 . /opt/natnode/argo-status.sh
 {
     echo "===== Wukong VPS · https://wukongvps.cloud ====="
-    if ! rc-service natnode-singbox status >/dev/null 2>&1; then
+    if ! service_active; then
         echo "提示：sing-box 未运行，以下仅为配置信息。请检查服务状态。"
     fi
     echo "链接包含登录凭据，请妥善保管。再次查看请运行 node-info"
@@ -509,20 +615,27 @@ EOF
 chmod 755 "$stage/node-info"
 mv -f "$stage/node-info" /usr/local/bin/node-info
 say "已安装 node-info。正在启动服务，请等待安装完成。"
+start_node() {
+    if [ "$OS" = debian ]; then systemctl start "$1.service"; else rc-service "$1" start; fi
+}
 start_tunnel() {
-    rc-service natnode-argo start >/dev/null || say "隧道启动失败，其他线路会继续启动。请检查 /var/log/natnode-argo.log"
+    start_node natnode-argo >/dev/null || say "隧道启动失败，其他线路会继续启动。请检查 /var/log/natnode-argo.log"
 }
 DEADLINE=$(( $(now_s) + 150 ))
 if [ "$B" = 1 ] && [ "$SMALL" = 1 ]; then
     start_tunnel
     wait_argo "$(( $(now_s) + 35 ))" || say "隧道仍在申请，先启动直连服务"
 fi
-rc-service natnode-singbox start >/dev/null || die "sing-box 启动失败，请检查 /var/log/natnode-singbox.log。可运行 node-info 查看配置。"
+start_node natnode-singbox >/dev/null || die "sing-box 启动失败，请检查 /var/log/natnode-singbox.log。可运行 node-info 查看配置。"
 if [ "$B" = 1 ] && [ "$SMALL" = 0 ]; then start_tunnel; fi
 if [ "$B" = 1 ]; then say "正在确认隧道及域名，请等待（含启动最多约 150 秒）。"; fi
 # ── 等待隧道就绪 ────────────────────────────────────────────────────────────
 if [ "$B" = 1 ] && ! wait_argo "$DEADLINE" && [ -z "$(argo_host || true)" ]; then
-    say "隧道仍未就绪，稍后用 node-info 取最新链接"
+    if metric ready >/dev/null && [ -z "$CF_ADDR" ]; then
+        say "隧道已连接，但临时域名尚未解析。稍后用 node-info 查看，其他已启动的线路不受影响。"
+    else
+        say "隧道仍未就绪，稍后用 node-info 取最新链接"
+    fi
     if tail -n 5 /var/log/natnode-argo.log 2>/dev/null | grep -q 'status 429'; then
         say "近期日志出现 Cloudflare 429，等待后台重试，勿反复重装"
     fi
@@ -531,13 +644,18 @@ if [ "$B" = 1 ] && ! wait_argo "$DEADLINE" && [ -z "$(argo_host || true)" ]; the
     fi
 fi
 
-# OpenRC can report "started" before the sockets are listening.
+# Check IPv4 sockets in the current network namespace on both systems.
+listening() {
+    awk -v ip="$2" -v port="$3" -v state="$4" '
+        $2==sprintf("%s:%04X",ip,port) && $4==state {found=1}
+        END{exit !found}' "/proc/net/$1"
+}
 ready() {
-    rc-service natnode-singbox status >/dev/null 2>&1 || return 1
-    [ "$A" = 0 ] || busybox netstat -lnt | grep -q ":$INNER_PORT " || return 1
-    [ "$B" = 0 ] || busybox netstat -lnt | grep -q "127.0.0.1:$WS_PORT " || return 1
-    [ "$C" = 0 ] || busybox netstat -lnu | grep -q ":$HY_PORT " || return 1
-    pidof sing-box >/dev/null
+    service_active || return 1
+    [ "$A" = 0 ] || listening tcp 00000000 "$INNER_PORT" 0A || return 1
+    [ "$B" = 0 ] || listening tcp 0100007F "$WS_PORT" 0A || return 1
+    [ "$C" = 0 ] || listening udp 00000000 "$HY_PORT" 07 || return 1
+    return 0
 }
 END=$(( $(now_s) + 20 ))
 until ready; do
