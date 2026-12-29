@@ -131,11 +131,12 @@ done
 UUID='' PRIV='' PUB='' SID='' WS_PATH='' WS_PORT='' HY_PASS=''
 [ ! -f "$PARAMS" ] || . "$PARAMS"
 # Only interactive A/C installs need an address lookup.
+DEFAULT_PORT=10000
 MODE=interactive
 case "$#" in
     0)
         [ ! -f "$PARAMS" ] || say "重装会停用未选择的协议，重新启动 B 会换临时域名。"
-        default_tcp=${PUBLIC_PORT:-1902}
+        default_tcp=${PUBLIC_PORT:-$DEFAULT_PORT}
         default_udp=${HY_PUBLIC:-$default_tcp}
         say "默认全选 A+B+C。端口为公网 → 内部：TCP $default_tcp → ${INNER_PORT:-$default_tcp}，UDP $default_udp → ${HY_PORT:-$default_udp}"
         CHOICE=$(ask '选择线路（回车全选，也可输入 a、b、c 或 a,b 等组合）' 'a,b,c')
@@ -149,7 +150,7 @@ case "$#" in
         INNER_PORT=$1 PUBLIC_PORT=$2 SERVER_ADDR=$3 SNI=$4 CF_ADDR=$5 NODE_NAME=$6
         [ "$CF_ADDR" != - ] || CF_ADDR=''
         CHOICE=${7:-a,b}
-        HY_PORT=${8:-1902} HY_PUBLIC=${9:-1902}
+        HY_PORT=${8:-$DEFAULT_PORT} HY_PUBLIC=${9:-$DEFAULT_PORT}
         ;;
     *) die "参数错误，请用 sh remote-install.sh 交互安装" ;;
 esac
@@ -166,11 +167,11 @@ if [ "$MODE" = interactive ]; then
         say "请按实际端口映射填写，不要占用 SSH。直接回车采用默认值。"
     fi
     if [ "$A" = 1 ]; then
-        PUBLIC_PORT=$(ask 'A · TCP 公网端口' "${PUBLIC_PORT:-1902}")
+        PUBLIC_PORT=$(ask 'A · TCP 公网端口' "${PUBLIC_PORT:-$DEFAULT_PORT}")
         INNER_PORT=$(ask 'A · TCP 内部端口' "${INNER_PORT:-$PUBLIC_PORT}")
     fi
     if [ "$C" = 1 ]; then
-        HY_PUBLIC=$(ask 'C · UDP 公网端口' "${HY_PUBLIC:-${PUBLIC_PORT:-1902}}")
+        HY_PUBLIC=$(ask 'C · UDP 公网端口' "${HY_PUBLIC:-${PUBLIC_PORT:-$DEFAULT_PORT}}")
         HY_PORT=$(ask 'C · UDP 内部端口' "${HY_PORT:-$HY_PUBLIC}")
     fi
 fi
